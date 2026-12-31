@@ -1,232 +1,149 @@
-# DAQiFi Core Example App (CLI)
+![DAQiFi Core CLI: DAQiFi Core from the command line](.github/images/readme-banner.webp)
 
-This is a lightweight CLI that demonstrates how to use `Daqifi.Core` to discover devices, connect, configure channels, stream data, and stop streaming. It is intended both as a reference for third-party developers and as a validation tool for hardware-in-the-loop testing.
+# DAQiFi Core CLI
 
-## Requirements
+[![.NET: 10](https://img.shields.io/badge/.NET-10-0083B7?style=flat-square)](https://dotnet.microsoft.com/download/dotnet/10.0)
+[![License: MIT](https://img.shields.io/badge/license-MIT-0083B7?style=flat-square)](LICENSE)
 
-- .NET 10 SDK
-- A DAQiFi device reachable via WiFi or USB/Serial
-- SD card operations require a USB/Serial connection (not available over WiFi)
+**[Quick start](#quick-start)** · **[Options](#options)** · **[Test a change of Core](#test-a-change-of-daqifi-core)** · **[Report a problem](https://github.com/daqifi/daqifi-core-example-app/issues)** · **[daqifi.com](https://daqifi.com/)**
 
-## Quick Start
+A command-line program for [DAQiFi Nyquist](https://daqifi.com/) devices, and an example of how to use
+[DAQiFi Core](https://github.com/daqifi/daqifi-core) in your own code. It finds a device, streams its inputs, works with
+its SD card and updates its firmware. [Program.cs](Program.cs) is the code to read.
 
-Discover devices:
+## Quick start
+
+You need the .NET 10 SDK, and a Nyquist on USB or on your network.
 
 ```bash
-dotnet run -- --discover
+git clone https://github.com/daqifi/daqifi-core-example-app.git
+cd daqifi-core-example-app
+dotnet run -- --discover          # devices on the network
+dotnet run -- --discover-serial   # devices on USB
 ```
 
-Connect and stream:
+Stream analog inputs 0 and 1 at 10 Hz for 10 seconds:
 
 ```bash
-dotnet run -- \
-  --ip 192.168.1.44 \
-  --port 9760 \
-  --rate 10 \
-  --channels 0000000011 \
-  --duration 10
+dotnet run -- --ip 192.168.1.44 --channels 3 --rate 10 --duration 10
+```
+
+Over USB, name the port instead, for example `COM3`, `/dev/ttyACM0` or `/dev/cu.usbmodem101`:
+
+```bash
+dotnet run -- --serial /dev/cu.usbmodem101 --channels 3 --rate 10 --duration 10
+```
+
+Save the samples to a file:
+
+```bash
+dotnet run -- --serial /dev/cu.usbmodem101 --channels 3 --format csv --output samples.csv
 ```
 
 ## Options
 
-- `--discover` discover devices over UDP
-- `--watch` continuously watch for WiFi devices (live `[+]`/`[-]` updates), bounded by `--duration`
-- `--watch-serial` continuously watch for serial devices (live `[+]`/`[-]` updates), bounded by `--duration`
-- `--ip <address>` device IP address
-- `--port <number>` TCP port (default 9760)
-- `--rate <hz>` sampling rate in Hz (default 100)
-- `--duration <seconds>` streaming duration (default 10)
-- `--channels <mask>` ADC channel enable mask (0/1 string)
-- `--limit <count>` stop after N stream messages
-- `--min-samples <count>` require at least N stream messages (exit code 2 on failure)
-- `--format <text|csv|jsonl>` output format for samples
-- `--output <path>` write samples to file instead of stdout
-- `--connect-timeout <seconds>` TCP connect timeout (default 5)
-- `--connect-attempts <n>` total connect attempts (default 1)
-- `--keep-connected` keep connection open after streaming stops
-- `--show-status` print the device status summary (channel counts, firmware, serial) after connecting
-- `--discover-timeout <seconds>` discovery timeout (default 5)
-- `--sd-list` list files on the SD card (USB/Serial only)
-- `--sd-storage` show SD card free/used/total space (USB/Serial only)
-- `--sd-log-start` start SD card logging (USB/Serial only)
-- `--sd-log-stop` stop SD card logging (USB/Serial only)
-- `--sd-download <filename>` download a file from the SD card and parse it, saved as `./<filename>`
-- `--sd-download-to <path>` destination for `--sd-download`: a file path, or a directory to save under the source file name
-- `--overwrite` allow `--sd-download` to replace an existing destination file (refused by default)
-- `--sd-delete <filename>` delete a file from the SD card (USB/Serial only)
-- `--sd-format` format the SD card (USB/Serial only)
-- `--fw-download-latest <dir>` download latest PIC32 firmware HEX into `<dir>`
-- `--fw-download-tag <tag> <dir>` download PIC32 firmware HEX for `<tag>` into `<dir>`
-- `--fw-update-hex <path>` run PIC32 firmware update from a local Intel HEX file (USB/Serial only)
-- `--fw-update-latest <dir>` download latest PIC32 firmware HEX to `<dir>`, then run update (USB/Serial only)
-- `--lan-chip-info` query the WiFi module chip ID, firmware version, and build date (USB/Serial only)
+`dotnet run -- --help` lists them too.
 
-## Watch Mode (Continuous Discovery)
+### Connection and discovery
 
-Unlike one-shot `--discover`/`--discover-serial`, watch mode keeps a live, deduplicated
-device set and prints `[+] discovered` / `[-] lost` transitions as devices appear and
-disappear. The run is bounded by `--duration` and can be stopped early with Ctrl+C.
+| Option | What it does |
+| --- | --- |
+| `--ip <address>`, `--port <number>` | Connect over the network. The port is 9760 by default |
+| `--serial <port>`, `--baud <rate>` | Connect over USB |
+| `--connect-timeout <seconds>`, `--connect-attempts <n>` | How long and how often to try. The defaults are 5 seconds and 1 attempt |
+| `--discover`, `--discover-serial` | List the devices on the network, or the serial ports |
+| `--discover-timeout <seconds>` | How long to look on the network (default 5) |
+| `--watch`, `--watch-serial` | Go on looking, and print `[+]` or `[-]` when a device comes or goes. Ends after `--duration`, or with Ctrl+C |
+| `--show-status` | Print the channels, firmware and serial number after connecting |
+| `--lan-chip-info` | Print the firmware version of the WiFi module (USB only) |
 
-Watch for serial devices for 30 seconds:
+### Streaming
 
-```bash
-dotnet run -- --watch-serial --duration 30
-```
+| Option | What it does |
+| --- | --- |
+| `--channels <mask>` | The analog inputs, as a decimal bitmask: 1 is input 0, 3 is inputs 0 and 1, 7 is inputs 0 to 2 |
+| `--rate <hz>` | Samples per second (default 100) |
+| `--duration <seconds>` | How long to stream (default 10) |
+| `--limit <count>` | Stop after this many messages |
+| `--min-samples <count>` | End with exit code 2 if fewer messages came |
+| `--format <text\|csv\|jsonl>` | `text` is one readable line per sample, `csv` is `timestamp,analog_values,digital_hex`, `jsonl` is one JSON object per line |
+| `--output <path>` | Write the samples to a file |
+| `--keep-connected` | Leave the connection open after the stream |
 
-Watch for WiFi devices:
+### SD card
 
-```bash
-dotnet run -- --watch --duration 30
-```
+Use USB for the card if you can. Over WiFi, DAQiFi Core refuses a card command that the firmware of the device doesn't
+support.
 
-Unplug/replug a device during the run to confirm the `[-] lost` line fires (after the
-miss threshold of consecutive missed passes). On exit, the final live set is printed.
+| Option | What it does | Connection |
+| --- | --- | --- |
+| `--sd-list` | List the files | USB, or WiFi if the firmware supports it |
+| `--sd-storage` | Show the free, used and total space | USB, or WiFi if the firmware supports it |
+| `--sd-download <filename>` | Download a file and parse it | USB, or WiFi if the firmware supports it |
+| `--sd-download-to <path>` | A file or folder for the download. The default is the current folder | |
+| `--overwrite` | Let the download replace a file on your computer | |
+| `--sd-delete <filename>` | Delete a file from the card | USB, or WiFi if the firmware supports it |
+| `--sd-log-start` | Record to the card. `--duration` ends it | USB |
+| `--sd-log-format <format>` | `protobuf` (default), `json` or `csv` | |
+| `--sd-log-stop` | Stop recording | USB or WiFi |
+| `--sd-format` | Format the card. This erases everything on it | USB |
+| `--sd-parse <path>` | Parse a `.bin` recording on your computer | |
+| `--sd-export-csv <path>` | With `--sd-parse`, write the samples as CSV | |
+| `--sd-capture-parse <path>` | Write a live stream to a file, then parse it | USB or WiFi |
 
-## SD Card
-
-List files:
+For example, download a recording into a folder:
 
 ```bash
-dotnet run -- --serial /dev/cu.usbmodem2101 --sd-list
+dotnet run -- --serial /dev/cu.usbmodem101 \
+  --sd-download log_20260206_101851.bin --sd-download-to ~/captures/
 ```
 
-Start logging (auto-stop after 5 seconds):
+### Firmware
 
-```bash
-dotnet run -- --serial /dev/cu.usbmodem2101 --sd-log-start --duration 5
-```
+| Option | What it does |
+| --- | --- |
+| `--fw-download-latest <folder>` | Download the latest firmware |
+| `--fw-download-tag <tag> <folder>` | Download the firmware of one release, for example `v3.10.0` |
+| `--fw-update-hex <path>` | Update the device from a file (USB only) |
+| `--fw-update-latest <folder>` | Download the latest firmware, then update the device (USB only) |
 
-Stop logging:
+## Exit codes
 
-```bash
-dotnet run -- --serial /dev/cu.usbmodem2101 --sd-log-stop
-```
+| Code | Meaning |
+| --- | --- |
+| `0` | Success |
+| `1` | The connection or the stream failed |
+| `2` | Fewer messages than `--min-samples` |
 
-Download and parse a file (saved as `./log_20260206_101851.bin`):
+## Test a change of DAQiFi Core
 
-```bash
-dotnet run -- --serial /dev/cu.usbmodem2101 --sd-download log_20260206_101851.bin
-```
-
-Download to a specific destination:
-
-```bash
-dotnet run -- --serial /dev/cu.usbmodem2101 --sd-download log_20260206_101851.bin \
-  --sd-download-to ~/captures/
-```
-
-Delete a file:
-
-```bash
-dotnet run -- --serial /dev/cu.usbmodem2101 --sd-delete log_20260206_101851.bin
-```
-
-Format the SD card:
-
-```bash
-dotnet run -- --serial /dev/cu.usbmodem2101 --sd-format
-```
-
-## Firmware Update
-
-Download latest PIC32 firmware HEX:
-
-```bash
-dotnet run -- --fw-download-latest /tmp/daqifi-firmware
-```
-
-Download PIC32 firmware HEX for a specific tag:
-
-```bash
-dotnet run -- --fw-download-tag v3.2.0 /tmp/daqifi-firmware
-```
-
-Run a PIC32 firmware update from a local HEX file:
+The program uses the published `Daqifi.Core` package. To run it with your own copy of DAQiFi Core, give the path of its
+project. The exit code says if enough data came, so a script or an AI agent can check a change on a real device:
 
 ```bash
 dotnet run -p:DaqifiCoreProjectPath=/path/to/daqifi-core/src/Daqifi.Core/Daqifi.Core.csproj -- \
-  --serial /dev/cu.usbmodem101 \
-  --baud 9600 \
-  --fw-update-hex /path/to/DAQiFi_Nyquist.hex
+  --ip 192.168.1.44 --channels 3 --rate 10 --duration 10 \
+  --min-samples 5 --format jsonl --output /tmp/daqifi-samples.jsonl
 ```
 
-Download latest PIC32 firmware and update in one command:
+## If something is wrong
 
-```bash
-dotnet run -p:DaqifiCoreProjectPath=/path/to/daqifi-core/src/Daqifi.Core/Daqifi.Core.csproj -- \
-  --serial /dev/cu.usbmodem101 \
-  --baud 9600 \
-  --fw-update-latest /tmp/daqifi-firmware
-```
+- **The connection times out.** Check the address with `--discover`, and that the WiFi of the device is on.
+- **No samples come.** Check `--channels` and `--rate`.
 
-The command logs firmware update state transitions and progress to stdout.
+## The DAQiFi family
 
-## Device Info
+| Project | What it is |
+| --- | --- |
+| [DAQiFi App](https://github.com/daqifi/daqifi-app) | See, record and analyze live signals on Windows, macOS, Linux, Android and iOS |
+| [DAQiFi Live](https://github.com/daqifi/daqifi-live) | The same signals in a web page, with nothing to install: [live.daqifi.com](https://live.daqifi.com/) |
+| [DAQiFi Monitor](https://github.com/daqifi/daqifi-monitor) | Long recordings on the device, collected for you and readable from anywhere (beta) |
+| [DAQiFi Core](https://github.com/daqifi/daqifi-core) | The .NET SDK, and an MCP server for AI assistants |
+| [DAQiFi Python](https://github.com/daqifi/daqifi-python-core) | The Python library, with notebooks, Home Assistant and Node-RED |
+| [DAQiFi for LabVIEW](https://github.com/daqifi/daqifi-labview) | VIs for LabVIEW |
+| [Nyquist Firmware](https://github.com/daqifi/daqifi-nyquist-firmware) | The firmware that runs on every Nyquist |
+| [Nyquist Hardware](https://github.com/daqifi/daqifi-nyquist-hardware) | Open schematics |
 
-Query the WiFi module chip ID, firmware version, and build date:
+---
 
-```bash
-dotnet run -p:DaqifiCoreProjectPath=/path/to/daqifi-core/src/Daqifi.Core/Daqifi.Core.csproj -- \
-  --serial /dev/cu.usbmodem101 \
-  --lan-chip-info
-```
-
-Example output:
-```
-Connected to /dev/cu.usbmodem101 @ 115200 baud
-Querying LAN chip info...
-ChipId:    1377184
-FwVersion: 19.7.7
-BuildDate: Mar 30 2022
-```
-
-## Output Formats
-
-- `text` (default): human-readable line per sample
-- `csv`: `timestamp,analog_values,digital_hex`
-- `jsonl`: one JSON object per line
-
-## Exit Codes
-
-- `0` success
-- `1` error during connect/stream
-- `2` validation failed (`--min-samples` not met)
-
-## AI Agents: Validation Workflow
-
-This app is designed to validate `daqifi-core` changes against real hardware. AI agents can run this CLI as a hardware-in-the-loop check after modifying `daqifi-core`.
-
-### Use local `daqifi-core` sources
-
-By default the app references the published NuGet package. To validate local changes, point the build to a local `Daqifi.Core.csproj` using the MSBuild property below.
-
-```bash
-dotnet run -p:DaqifiCoreProjectPath=/path/to/daqifi-core/src/Daqifi.Core/Daqifi.Core.csproj -- \
-  --ip 192.168.1.44 \
-  --port 9760 \
-  --rate 10 \
-  --channels 0000000011 \
-  --duration 10 \
-  --min-samples 5
-```
-
-### Recommended validation command
-
-```bash
-dotnet run -p:DaqifiCoreProjectPath=/path/to/daqifi-core/src/Daqifi.Core/Daqifi.Core.csproj -- \
-  --ip 192.168.1.44 \
-  --port 9760 \
-  --rate 10 \
-  --channels 0000000011 \
-  --duration 10 \
-  --min-samples 5 \
-  --format jsonl \
-  --output /tmp/daqifi-samples.jsonl
-```
-
-The command exits non-zero if it fails to connect/stream or if `--min-samples` is not met.
-
-## Troubleshooting
-
-- If connect times out, confirm the device IP/port and that LAN is enabled.
-- If no samples appear, verify channel mask and sampling rate.
+Made by [DAQiFi](https://daqifi.com/) · [Contact](https://daqifi.com/contact) · [MIT license](LICENSE)
