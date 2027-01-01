@@ -143,10 +143,22 @@ def check_csv_has_a_column_for_each_input(app):
             assert abs(float(row["AI1 (V)"]) - 2) < 0.01 and abs(float(row["AI3 (V)"]) - 4) < 0.01, row
 
 
-def check_json_lines_join_analog_and_digital(app):
-    result, context = run(app, Board(), "--channels", 3, "--digital", "--rate", 50, "--limit", 10, "--format", "jsonl")
+def check_stdout_is_only_csv(app):
+    result, context = run(
+        app, Board(), "--channels", 10, "--rate", 100, "--limit", 20, "--format", "csv", "--show-status", "--connect-attempts", 2)
     assert result.returncode == 0, context
-    rows = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+    header, *rows = csv.reader(result.stdout.splitlines())
+    assert header == ["Time", "AI1 (V)", "AI3 (V)"] and len(rows) == 20, context
+    for _, ai1, ai3 in rows:
+        assert abs(float(ai1) - 2) < 0.01 and abs(float(ai3) - 4) < 0.01, context
+    assert "Connected to" in result.stderr and "20 sample(s)" in result.stderr, context
+
+
+def check_json_lines_join_analog_and_digital(app):
+    result, context = run(
+        app, Board(), "--channels", 3, "--digital", "--rate", 50, "--limit", 10, "--format", "jsonl", "--show-status")
+    assert result.returncode == 0, context
+    rows = [json.loads(line) for line in result.stdout.splitlines()]
     assert len(rows) == 10, context
     for row in rows:
         assert [round(value, 2) for value in row["analog"]] == [1, 2] and row["digital"] == 5, row
@@ -184,6 +196,14 @@ def check_a_capture_keeps_the_names_of_the_inputs(app):
         rows = list(csv.DictReader(out.open()))
         assert list(rows[0]) == ["Time", "AI1 (V)", "AI3 (V)", "DIO"], rows[0]
         assert abs(float(rows[-1]["AI1 (V)"]) - 2) < 0.01 and abs(float(rows[-1]["AI3 (V)"]) - 4) < 0.01, rows[-1]
+
+
+def check_a_capture_never_exports_over_itself(app):
+    with tempfile.TemporaryDirectory() as directory:
+        log = Path(directory) / "test.bin"
+        for option in ("--sd-export-csv", "--output"):
+            result, context = run(app, Board(), "--rate", 100, "--duration", 1, "--sd-capture-parse", log, option, log)
+            assert result.returncode == 1 and option in result.stderr and not log.exists(), context
 
 
 def main():

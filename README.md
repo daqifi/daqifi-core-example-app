@@ -78,7 +78,7 @@ Time,AI0 (V),AI1 (V)
 | `--limit <count>` | Stop after this many samples. All inputs at one moment are one sample |
 | `--min-samples <count>` | End with exit code 2 if fewer samples came |
 | `--format <text\|csv\|jsonl>` | `text` is one readable line per sample. `csv` has a column for each input, with its name and unit. `jsonl` is one JSON object per line: `time`, `ts` (the counter of the device), `analog` (volts, in the order of the inputs) and `digital` (the lines as one number, line 0 in the lowest bit) |
-| `--output <path>` | Write the samples to a file |
+| `--output <path>` | Write the samples to a file. Without it they go to stdout, and with `csv` and `jsonl` all messages go to stderr, so another program can read stdout as it is |
 
 ### SD card
 
@@ -98,7 +98,7 @@ support.
 | `--sd-log-stop` | Stop recording | USB or WiFi |
 | `--sd-format` | Format the card. This erases everything on it | USB |
 | `--sd-parse <path>` | Parse a recording on your computer: `.bin`, `.json` or `.csv`. A `.bin` file doesn't say which inputs it holds, so give the `--channels` of the recording | |
-| `--sd-export-csv <path>` | With `--sd-parse` or `--sd-capture-parse`, write the samples as CSV | |
+| `--sd-export-csv <path>` | With `--sd-parse` or `--sd-capture-parse`, write the samples as CSV. An older file of that name is replaced only when the export is complete | |
 | `--sd-capture-parse <path>` | Write a live stream to a file, then parse it | USB or WiFi |
 
 For example, download a recording into a folder:
@@ -141,6 +141,7 @@ Two checks run without a device, against a small simulated board:
 ```bash
 dotnet build
 python3 tests/live_stream.py bin/Debug/net10.0/Daqifi.Core.Cli.dll
+python3 tests/sd_export.py bin/Debug/net10.0/Daqifi.Core.Cli.dll
 python3 tests/sd_parse_limit.py bin/Debug/net10.0/Daqifi.Core.Cli.dll
 ```
 

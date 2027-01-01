@@ -59,6 +59,13 @@ internal class Program
             return 1;
         }
 
+        if (options.OutputFormat != OutputFormat.Text && string.IsNullOrWhiteSpace(options.OutputPath))
+        {
+            // Another program reads the samples from stdout, so everything else goes to stderr.
+            // CreateOutputWriter opens stdout itself and isn't redirected.
+            Console.SetOut(Console.Error);
+        }
+
         // Continuous "watch" mode owns its own exit code and is a dedicated dispatch
         // path: handle it before one-shot discovery so the two never run together.
         if (options.Watch && options.WatchSerial)
@@ -1143,6 +1150,11 @@ internal class Program
             return 1;
         }
 
+        if (WritesOverTheRecording(filePath, options))
+        {
+            return 1;
+        }
+
         // When the file was downloaded, its identity for parsing purposes is the device-side name.
         var formatSourceName = sourceFileName ?? filePath;
 
@@ -1269,10 +1281,28 @@ internal class Program
         Console.WriteLine($"Exporting CSV to: {outputPath}");
         var stopwatch = Stopwatch.StartNew();
 
+        // Written beside the file and renamed at the end, so that a failed export leaves an older CSV as it was.
         var source = session.AsSampleSource();
-        await using (var writer = new StreamWriter(outputPath))
+        var target = RealPath(outputPath);
+        var partial = $"{target}.{Guid.NewGuid():N}.partial";
+        try
         {
-            await new CsvExporter().ExportAsync(source, writer, ReadableCsv);
+            await using (var writer = new StreamWriter(partial))
+            {
+                await new CsvExporter().ExportAsync(source, writer, ReadableCsv);
+            }
+
+            if (source.RowCount == 0)
+            {
+                Console.Error.WriteLine("The log has no samples, so no CSV was written.");
+                return 1;
+            }
+
+            File.Move(partial, target, overwrite: true);
+        }
+        finally
+        {
+            File.Delete(partial);
         }
 
         Console.WriteLine($"Wrote {source.RowCount:N0} rows in {stopwatch.Elapsed.TotalSeconds:F2}s");
@@ -1284,13 +1314,39 @@ internal class Program
                 "Warning: some samples have more analog values than the log names inputs. Those values are not in the CSV.");
         }
 
-        if (source.RowCount == 0)
+        return 0;
+    }
+
+    /// <summary>
+    /// Whether <c>--sd-export-csv</c> or <c>--output</c> names the recording itself. Writing there would empty
+    /// it before it is read. Prints the error.
+    /// </summary>
+    private static bool WritesOverTheRecording(string recordingPath, CliOptions options)
+    {
+        var ignoreCase = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        foreach (var (name, path) in new[] { ("--sd-export-csv", options.SdExportCsvPath), ("--output", options.OutputPath) })
         {
-            Console.Error.WriteLine("The log has no samples.");
-            return 1;
+            if (!string.IsNullOrWhiteSpace(path) && string.Equals(RealPath(path), RealPath(recordingPath), ignoreCase))
+            {
+                Console.Error.WriteLine($"{name} names the recording itself: {path}. Choose another file.");
+                return true;
+            }
         }
 
-        return 0;
+        return false;
+    }
+
+    /// <summary>The full path with every symbolic link followed, also when the file doesn't exist yet.</summary>
+    private static string RealPath(string path)
+    {
+        var full = Path.GetFullPath(path);
+        if (Path.GetDirectoryName(full) is not { } directory)
+        {
+            return full;
+        }
+
+        var file = new FileInfo(Path.Combine(RealPath(directory), Path.GetFileName(full)));
+        return file.LinkTarget is null ? file.FullName : RealPath(file.ResolveLinkTarget(returnFinalTarget: true)!.FullName);
     }
 
     /// <summary>
@@ -1299,6 +1355,11 @@ internal class Program
     /// </summary>
     private static async Task<int> RunCaptureAndParseAsync(CliOptions options)
     {
+        if (WritesOverTheRecording(options.CaptureAndParsePath!, options))
+        {
+            return 1;
+        }
+
         var connection = await ConnectAsync(options);
         if (connection is null)
         {
@@ -1537,6 +1598,7 @@ internal class Program
         Console.WriteLine("Output Options:");
         Console.WriteLine("  --format <text|csv|jsonl> Output format for stream samples (default: text).");
         Console.WriteLine("  --output <path>          Write samples to file instead of stdout.");
+        Console.WriteLine("                           Without it, csv and jsonl send all messages to stderr.");
         Console.WriteLine("  --show-status            Print the device status summary after connecting.");
         Console.WriteLine();
         Console.WriteLine("SD Card Options:");
