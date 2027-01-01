@@ -28,6 +28,11 @@ Stream analog inputs 0 and 1 at 10 Hz for 10 seconds:
 dotnet run -- --ip 192.168.1.44 --channels 3 --rate 10 --duration 10
 ```
 
+```
+18:22:36.302  AI0=2.4762 V  AI1=1.5946 V
+18:22:36.402  AI0=1.9988 V  AI1=1.7118 V
+```
+
 Over USB, name the port instead, for example `COM3`, `/dev/ttyACM0` or `/dev/cu.usbmodem101`:
 
 ```bash
@@ -38,6 +43,11 @@ Save the samples to a file:
 
 ```bash
 dotnet run -- --serial /dev/cu.usbmodem101 --channels 3 --format csv --output samples.csv
+```
+
+```
+Time,AI0 (V),AI1 (V)
+2027-01-01T18:22:36.3020000+00:00,2.4761904761904763,1.5946275946275945
 ```
 
 ## Options
@@ -61,14 +71,14 @@ dotnet run -- --serial /dev/cu.usbmodem101 --channels 3 --format csv --output sa
 
 | Option | What it does |
 | --- | --- |
-| `--channels <mask>` | The analog inputs, as a decimal bitmask: 1 is input 0, 3 is inputs 0 and 1, 7 is inputs 0 to 2 |
+| `--channels <mask>` | The analog inputs, as a decimal bitmask: 1 is input 0 (the default), 3 is inputs 0 and 1, 7 is inputs 0 to 2 |
+| `--digital` | Stream the digital lines too |
 | `--rate <hz>` | Samples per second (default 100) |
 | `--duration <seconds>` | How long to stream (default 10) |
-| `--limit <count>` | Stop after this many messages |
-| `--min-samples <count>` | End with exit code 2 if fewer messages came |
-| `--format <text\|csv\|jsonl>` | `text` is one readable line per sample, `csv` is `timestamp,analog_values,digital_hex`, `jsonl` is one JSON object per line |
+| `--limit <count>` | Stop after this many samples. All inputs at one moment are one sample |
+| `--min-samples <count>` | End with exit code 2 if fewer samples came |
+| `--format <text\|csv\|jsonl>` | `text` is one readable line per sample. `csv` has a column for each input, with its name and unit. `jsonl` is one JSON object per line: `time`, `ts` (the counter of the device), `analog` (volts, in the order of the inputs) and `digital` (the lines as one number, line 0 in the lowest bit) |
 | `--output <path>` | Write the samples to a file |
-| `--keep-connected` | Leave the connection open after the stream |
 
 ### SD card
 
@@ -83,12 +93,12 @@ support.
 | `--sd-download-to <path>` | A file or folder for the download. The default is the current folder | |
 | `--overwrite` | Let the download replace a file on your computer | |
 | `--sd-delete <filename>` | Delete a file from the card | USB, or WiFi if the firmware supports it |
-| `--sd-log-start` | Record to the card. `--duration` ends it | USB |
+| `--sd-log-start` | Record to the card, all analog inputs or those of `--channels`. `--duration` ends it | USB |
 | `--sd-log-format <format>` | `protobuf` (default), `json` or `csv` | |
 | `--sd-log-stop` | Stop recording | USB or WiFi |
 | `--sd-format` | Format the card. This erases everything on it | USB |
-| `--sd-parse <path>` | Parse a `.bin` recording on your computer | |
-| `--sd-export-csv <path>` | With `--sd-parse`, write the samples as CSV | |
+| `--sd-parse <path>` | Parse a recording on your computer: `.bin`, `.json` or `.csv`. A `.bin` file doesn't say which inputs it holds, so give the `--channels` of the recording | |
+| `--sd-export-csv <path>` | With `--sd-parse` or `--sd-capture-parse`, write the samples as CSV | |
 | `--sd-capture-parse <path>` | Write a live stream to a file, then parse it | USB or WiFi |
 
 For example, download a recording into a folder:
@@ -113,7 +123,7 @@ dotnet run -- --serial /dev/cu.usbmodem101 \
 | --- | --- |
 | `0` | Success |
 | `1` | The connection or the stream failed |
-| `2` | Fewer messages than `--min-samples` |
+| `2` | Fewer samples than `--min-samples` |
 
 ## Test a change of DAQiFi Core
 
@@ -126,10 +136,19 @@ dotnet run -p:DaqifiCoreProjectPath=/path/to/daqifi-core/src/Daqifi.Core/Daqifi.
   --min-samples 5 --format jsonl --output /tmp/daqifi-samples.jsonl
 ```
 
+Two checks run without a device, against a small simulated board:
+
+```bash
+dotnet build
+python3 tests/live_stream.py bin/Debug/net10.0/Daqifi.Core.Cli.dll
+python3 tests/sd_parse_limit.py bin/Debug/net10.0/Daqifi.Core.Cli.dll
+```
+
 ## If something is wrong
 
 - **The connection times out.** Check the address with `--discover`, and that the WiFi of the device is on.
-- **No samples come.** Check `--channels` and `--rate`.
+- **Another program uses the device.** Connecting ends its stream. Close that program first.
+- **A voltage is wrong.** Check `--channels`: 2 is input 1 alone, not two inputs.
 
 ## The DAQiFi family
 

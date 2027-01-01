@@ -1,7 +1,7 @@
 """Check SD parse limits without a device.
 
 Build the CLI, then run:
-    python3 tests/sd_parse_limit.py bin/Debug/net9.0/Daqifi.Core.Cli.dll
+    python3 tests/sd_parse_limit.py bin/Debug/net10.0/Daqifi.Core.Cli.dll
 """
 
 import json
