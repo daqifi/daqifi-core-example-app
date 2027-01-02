@@ -1249,22 +1249,10 @@ internal class Program
                 return await ExportSdSessionToCsvAsync(session, options.SdExportCsvPath!);
             }
 
-            var sampleCount = 0;
-            using var outputWriter = CreateOutputWriter(options);
-
-            await foreach (var sample in session.Samples)
-            {
-                var analogStr = string.Join(", ",
-                    sample.AnalogValues.Select(v => v.ToString("F3", CultureInfo.InvariantCulture)));
-                outputWriter.WriteLine(
-                    $"[{sample.Timestamp:HH:mm:ss.fff}] analog=[{analogStr}] digital=0x{sample.DigitalData:X}");
-
-                sampleCount++;
-                if (options.MessageLimit > 0 && sampleCount >= options.MessageLimit)
-                {
-                    break;
-                }
-            }
+            var sampleCount = string.IsNullOrWhiteSpace(options.OutputPath)
+                ? await WriteSdSamplesAsync(session, CreateOutputWriter(options), options.MessageLimit)
+                : await ReplaceWhenCompleteAsync(
+                    options.OutputPath, writer => WriteSdSamplesAsync(session, writer, options.MessageLimit), _ => true);
 
             Console.WriteLine($"Total samples: {sampleCount}");
             return 0;
@@ -1276,33 +1264,72 @@ internal class Program
         }
     }
 
+    /// <summary>Writes one line per sample and returns how many there were. A limit of 0 means all of them.</summary>
+    private static async Task<int> WriteSdSamplesAsync(SdCardLogSession session, TextWriter writer, int limit)
+    {
+        var count = 0;
+        await foreach (var sample in session.Samples)
+        {
+            var analogStr = string.Join(", ",
+                sample.AnalogValues.Select(v => v.ToString("F3", CultureInfo.InvariantCulture)));
+            await writer.WriteLineAsync(
+                $"[{sample.Timestamp:HH:mm:ss.fff}] analog=[{analogStr}] digital=0x{sample.DigitalData:X}");
+
+            count++;
+            if (limit > 0 && count >= limit)
+            {
+                break;
+            }
+        }
+
+        await writer.FlushAsync();
+        return count;
+    }
+
+    /// <summary>
+    /// Writes a file beside <paramref name="path"/> and renames it at the end, if <paramref name="keep"/> says so.
+    /// A failure leaves an older file as it was. The recording survives too when the path is a hard link to it.
+    /// </summary>
+    private static async Task<T> ReplaceWhenCompleteAsync<T>(string path, Func<TextWriter, Task<T>> write, Func<T, bool> keep)
+    {
+        var target = RealPath(path);
+        var partial = $"{target}.{Guid.NewGuid():N}.partial";
+        try
+        {
+            T result;
+            await using (var writer = new StreamWriter(partial))
+            {
+                result = await write(writer);
+            }
+
+            if (keep(result))
+            {
+                File.Move(partial, target, overwrite: true);
+            }
+
+            return result;
+        }
+        finally
+        {
+            File.Delete(partial);
+        }
+    }
+
     private static async Task<int> ExportSdSessionToCsvAsync(SdCardLogSession session, string outputPath)
     {
         Console.WriteLine($"Exporting CSV to: {outputPath}");
         var stopwatch = Stopwatch.StartNew();
 
-        // Written beside the file and renamed at the end, so that a failed export leaves an older CSV as it was.
         var source = session.AsSampleSource();
-        var target = RealPath(outputPath);
-        var partial = $"{target}.{Guid.NewGuid():N}.partial";
-        try
+        var rows = await ReplaceWhenCompleteAsync(outputPath, async writer =>
         {
-            await using (var writer = new StreamWriter(partial))
-            {
-                await new CsvExporter().ExportAsync(source, writer, ReadableCsv);
-            }
-
-            if (source.RowCount == 0)
-            {
-                Console.Error.WriteLine("The log has no samples, so no CSV was written.");
-                return 1;
-            }
-
-            File.Move(partial, target, overwrite: true);
-        }
-        finally
+            await new CsvExporter().ExportAsync(source, writer, ReadableCsv);
+            return source.RowCount;
+        }, count => count > 0);
+        if (rows == 0)
         {
-            File.Delete(partial);
+            Console.Error.WriteLine("The log has no samples, so no CSV was written.");
+            return 1;
         }
 
         Console.WriteLine($"Wrote {source.RowCount:N0} rows in {stopwatch.Elapsed.TotalSeconds:F2}s");

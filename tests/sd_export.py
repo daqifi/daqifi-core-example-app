@@ -38,6 +38,18 @@ def check_a_recording_is_never_written_over(app, folder):
             assert log.read_text() == GOOD, context
 
 
+def check_a_hard_link_to_the_recording_does_not_empty_it(app, folder):
+    log = folder / "log.json"
+    log.write_text(GOOD)
+    for option in ("--sd-export-csv", "--output"):
+        alias = folder / f"alias{option}"
+        alias.hardlink_to(log)
+        result, context = run(app, "--sd-parse", log, option, alias)
+        assert result.returncode == 0, context
+        assert log.read_text() == GOOD, context
+        assert len(alias.read_text().splitlines()) == (6 if option == "--sd-export-csv" else 5), context
+
+
 def check_a_failed_export_keeps_the_older_file(app, folder):
     log, out = folder / "log.json", folder / "out.csv"
     out.write_text("older")
