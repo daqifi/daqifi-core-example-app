@@ -19,3 +19,12 @@ jobs:
 
       - name: Build
         run: dotnet build -c Release --no-restore
+
+      - name: Check SD parse limits
+        run: python3 tests/sd_parse_limit.py bin/Release/net10.0/Daqifi.Core.Cli.dll
+
+      - name: Check that an export never harms a file
+        run: python3 tests/sd_export.py bin/Release/net10.0/Daqifi.Core.Cli.dll
+
+      - name: Check the live stream
+        run: python3 tests/live_stream.py bin/Release/net10.0/Daqifi.Core.Cli.dll

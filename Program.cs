@@ -1,15 +1,15 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Text;
-using Daqifi.Core.Communication.Messages;
-using Daqifi.Core.Communication.Producers;
+using System.Text.Json;
+using Daqifi.Core.Channel;
 using Daqifi.Core.Communication.Transport;
 using Daqifi.Core.Device;
 using Daqifi.Core.Device.Discovery;
-using Daqifi.Core.Device.Protocol;
 using Daqifi.Core.Device.SdCard;
+using Daqifi.Core.Export;
 using Daqifi.Core.Firmware;
-using Daqifi.Core.Logging.Export;
 using Google.Protobuf;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -59,6 +59,13 @@ internal class Program
             return 1;
         }
 
+        if (options.OutputFormat != OutputFormat.Text && string.IsNullOrWhiteSpace(options.OutputPath))
+        {
+            // Another program reads the samples from stdout, so everything else goes to stderr.
+            // CreateOutputWriter opens stdout itself and isn't redirected.
+            Console.SetOut(Console.Error);
+        }
+
         // Continuous "watch" mode owns its own exit code and is a dedicated dispatch
         // path: handle it before one-shot discovery so the two never run together.
         if (options.Watch && options.WatchSerial)
@@ -69,7 +76,7 @@ internal class Program
 
         if (options.Watch)
         {
-            return await RunWatchAsync(new WiFiDeviceFinder(), options);
+            return await RunWatchAsync(new WifiDeviceFinder(), options);
         }
 
         if (options.WatchSerial)
@@ -170,7 +177,7 @@ internal class Program
     /// <summary>
     /// A connected device together with the human-readable description of how it was reached.
     /// </summary>
-    private sealed record Connection(DaqifiDevice Device, string Description);
+    private sealed record Connection(DaqifiStreamingDevice Device, string Description);
 
     /// <summary>
     /// Connects to the device described by <paramref name="options"/> over serial or TCP.
@@ -186,7 +193,7 @@ internal class Program
             ConnectionRetry = new ConnectionRetryOptions
             {
                 Enabled = options.ConnectAttempts > 1,
-                MaxAttempts = Math.Max(1, options.ConnectAttempts),
+                MaximumAttempts = Math.Max(1, options.ConnectAttempts),
                 ConnectionTimeout = TimeSpan.FromSeconds(options.ConnectTimeoutSeconds)
             }
         };
@@ -230,150 +237,69 @@ internal class Program
             return 1;
         }
 
-        var device = connection.Device;
-        var connectionDescription = connection.Description;
+        // Disposing the device disconnects it.
+        await using var device = connection.Device;
+        EventHandler<DeviceStateChangedEventArgs> onStateChanged =
+            (_, eventArgs) => Console.WriteLine($"Status: {eventArgs.CurrentState}");
+        device.StateChanged += onStateChanged;
 
-        using var _ = device;
-        using var outputWriter = CreateOutputWriter(options);
-
-        device.StatusChanged += (_, eventArgs) =>
-        {
-            Console.WriteLine($"Status: {eventArgs.Status}");
-        };
-
-        using var stopCts = new CancellationTokenSource();
-        if (options.DurationSeconds > 0)
-        {
-            stopCts.CancelAfter(TimeSpan.FromSeconds(options.DurationSeconds));
-        }
-
-        var messageCount = 0;
-
-        // The device sends analog and digital data in separate protobuf
-        // messages that share the same timestamp. We buffer the pending
-        // analog message and merge it with the subsequent digital message
-        // before writing a single combined output row.
-        DaqifiOutMessage? pendingAnalog = null;
-        var pendingLock = new object();
-
-        device.MessageReceived += (_, eventArgs) =>
-        {
-            if (stopCts.IsCancellationRequested)
-            {
-                return;
-            }
-
-            if (eventArgs.Message.Data is not DaqifiOutMessage message)
-            {
-                return;
-            }
-
-            if (options.ShowStatusMessages && ProtobufProtocolHandler.DetectMessageType(message) == ProtobufMessageType.Status)
-            {
-                WriteStatusSummary(message);
-                return;
-            }
-
-            if (!IsStreamLikeMessage(message))
-            {
-                return;
-            }
-
-            lock (pendingLock)
-            {
-                var hasAnalog = message.AnalogInData.Count > 0 || message.AnalogInDataFloat.Count > 0;
-                var hasDigital = message.DigitalData.Length > 0;
-
-                if (hasAnalog && !hasDigital)
-                {
-                    // Flush any stale pending message before buffering the new one
-                    if (pendingAnalog != null)
-                    {
-                        WriteMergedSample(outputWriter, pendingAnalog, null, options.OutputFormat, ref messageCount, options.MessageLimit, stopCts);
-                    }
-
-                    pendingAnalog = message;
-                    return;
-                }
-
-                if (hasDigital && pendingAnalog != null && pendingAnalog.MsgTimeStamp == message.MsgTimeStamp)
-                {
-                    // Matching pair — merge and write
-                    WriteMergedSample(outputWriter, pendingAnalog, message, options.OutputFormat, ref messageCount, options.MessageLimit, stopCts);
-                    pendingAnalog = null;
-                    return;
-                }
-
-                // Digital-only with no matching analog, or timestamp mismatch
-                if (pendingAnalog != null)
-                {
-                    WriteMergedSample(outputWriter, pendingAnalog, null, options.OutputFormat, ref messageCount, options.MessageLimit, stopCts);
-                    pendingAnalog = null;
-                }
-
-                WriteMergedSample(outputWriter, message, null, options.OutputFormat, ref messageCount, options.MessageLimit, stopCts);
-            }
-        };
-
-        Console.CancelKeyPress += (_, eventArgs) =>
+        using var stop = new CancellationTokenSource();
+        ConsoleCancelEventHandler onCtrlC = (_, eventArgs) =>
         {
             eventArgs.Cancel = true;
-            stopCts.Cancel();
+            stop.Cancel();
         };
+        Console.CancelKeyPress += onCtrlC;
 
         try
         {
-            Console.WriteLine($"Connected to {connectionDescription}");
+            Console.WriteLine($"Connected to {connection.Description}");
 
             if (options.ShowStatusMessages)
             {
-                // The device's status message is requested and consumed during connect, before this
-                // method gets a chance to subscribe, and the device does not re-send one while
-                // streaming. Print the summary from the metadata that connect already parsed
-                // instead of waiting for a message that will never arrive.
                 WriteStatusSummary(device.Metadata);
             }
 
-            if (!string.IsNullOrWhiteSpace(options.ChannelMask))
-            {
-                if (!IsValidChannelMask(options.ChannelMask))
-                {
-                    Console.Error.WriteLine($"Invalid channel mask: {options.ChannelMask}");
-                    return 1;
-                }
+            var channels = SelectChannels(device, options);
+            device.EnableChannels(channels);
+            device.SampleRateHz = options.SampleRate;
 
-                device.Send(ScpiMessageProducer.EnableAdcChannels(options.ChannelMask));
-            }
-
-            device.Send(ScpiMessageProducer.StartStreaming(options.SampleRate));
-            Console.WriteLine($"Streaming at {options.SampleRate} Hz...");
+            // The reader listens before the stream starts, so it gets the first sample too.
+            await using var output = CreateOutputWriter(options);
+            var rows = new LiveRows(device, options.MessageLimit);
+            var writing = WriteRowsAsync(rows, channels, output, options.OutputFormat, stop.Token);
 
             try
             {
-                await Task.Delay(Timeout.InfiniteTimeSpan, stopCts.Token);
-            }
-            catch (OperationCanceledException)
-            {
-                // Expected when cancellation is requested.
-            }
-
-            device.Send(ScpiMessageProducer.StopStreaming);
-            Console.WriteLine("Streaming stopped.");
-
-            // Flush any buffered analog-only message that never got a matching digital
-            lock (pendingLock)
-            {
-                if (pendingAnalog != null)
+                await device.StartStreamingAsync(stop.Token);
+                Console.WriteLine($"Streaming at {options.SampleRate} Hz...");
+                if (options.DurationSeconds > 0)
                 {
-                    WriteMergedSample(outputWriter, pendingAnalog, null, options.OutputFormat, ref messageCount, options.MessageLimit, stopCts);
-                    pendingAnalog = null;
+                    stop.CancelAfter(TimeSpan.FromSeconds(options.DurationSeconds));
                 }
             }
+            catch
+            {
+                // End the reader first: nothing will come.
+                stop.Cancel();
+                await writing;
+                throw;
+            }
 
-            if (options.MinSamples > 0 && messageCount < options.MinSamples)
+            await writing;
+            await device.StopStreamingAsync();
+            Console.WriteLine($"Streaming stopped. {rows.Count} sample(s).");
+
+            if (device.DroppedLiveSampleCount > 0)
             {
                 Console.Error.WriteLine(
-                    $"Validation failed: received {messageCount} sample(s), expected at least {options.MinSamples}.");
+                    $"Warning: {device.DroppedLiveSampleCount} value(s) lost, because this computer did not keep up.");
+            }
+
+            if (options.MinSamples > 0 && rows.Count < options.MinSamples)
+            {
+                Console.Error.WriteLine(
+                    $"Validation failed: received {rows.Count} sample(s), expected at least {options.MinSamples}.");
                 return 2;
             }
 
@@ -386,19 +312,79 @@ internal class Program
         }
         finally
         {
-            try
-            {
-                if (!options.KeepConnected)
-                {
-                    device.Disconnect();
-                }
-            }
-            catch (Exception ex)
-            {
-                Console.Error.WriteLine($"Disconnect error: {FormatException(ex)}");
-            }
+            Console.CancelKeyPress -= onCtrlC;
+            device.StateChanged -= onStateChanged;
         }
     }
+
+    /// <summary>
+    /// The inputs that <c>--channels</c> and <c>--digital</c> name. Without <c>--channels</c>, analog input 0.
+    /// </summary>
+    /// <exception cref="ArgumentException">The mask is not a number, or names an input that the device lacks.</exception>
+    private static List<IChannel> SelectChannels(DaqifiStreamingDevice device, CliOptions options)
+    {
+        var all = device.GetChannelsSnapshot();
+        var selected = new List<IChannel>();
+
+        foreach (var number in ChannelNumbers(options.ChannelMask) ?? [0])
+        {
+            selected.Add(
+                all.FirstOrDefault(c => c.Type == ChannelType.Analog && c.ChannelNumber == number)
+                ?? throw new ArgumentException($"This device has no analog input {number} (--channels {options.ChannelMask})."));
+        }
+
+        if (options.Digital)
+        {
+            selected.AddRange(all.Where(c => c.Type == ChannelType.Digital));
+        }
+
+        return selected.Count > 0
+            ? selected
+            : throw new ArgumentException("No input to stream. Use --channels or --digital.");
+    }
+
+    /// <summary>The numbers of the inputs in a <c>--channels</c> mask, or null without one.</summary>
+    private static List<int>? ChannelNumbers(string? maskText)
+    {
+        if (string.IsNullOrWhiteSpace(maskText))
+        {
+            return null;
+        }
+
+        return uint.TryParse(maskText, NumberStyles.None, CultureInfo.InvariantCulture, out var mask)
+            ? Enumerable.Range(0, 32).Where(number => (mask & (1u << number)) != 0).ToList()
+            : throw new ArgumentException($"Invalid channel mask: {maskText}. Use a decimal number, for example 3.");
+    }
+
+    /// <summary>
+    /// Writes the rows in the format that the user asked for, until they end.
+    /// </summary>
+    private static async Task WriteRowsAsync(
+        LiveRows rows,
+        IReadOnlyList<IChannel> channels,
+        TextWriter output,
+        OutputFormat format,
+        CancellationToken stop)
+    {
+        if (format == OutputFormat.Csv)
+        {
+            // Core writes the CSV. It needs only the samples and the columns.
+            var source = new LiveStreamSampleSource(rows.ReadSamplesAsync(stop), channels, null, null);
+            await new CsvExporter().ExportAsync(source, output, ReadableCsv);
+            return;
+        }
+
+        await foreach (var row in rows.ReadAsync(stop))
+        {
+            output.WriteLine(format == OutputFormat.Jsonl ? ToJsonLine(row, channels) : ToTextLine(row, channels));
+        }
+    }
+
+    /// <summary>Short column names: <c>Time,AI0 (V),AI1 (V)</c>.</summary>
+    private static readonly CsvExportOptions ReadableCsv = new()
+    {
+        ColumnHeader = (channel, unit) => unit is null ? channel.ChannelName : $"{channel.ChannelName} ({unit})"
+    };
 
     private static async Task<int> RunFirmwareUpdateAsync(
         CliOptions options,
@@ -421,7 +407,7 @@ internal class Program
         var connectionDescription = connection.Description;
 
         using var _ = device;
-        using var hidTransport = new HidLibraryTransport();
+        using var hidTransport = HidTransport.ForPic32Bootloader();
         using var httpClient = new HttpClient();
         using var firmwareUpdateService = new FirmwareUpdateService(
             hidTransport,
@@ -451,17 +437,11 @@ internal class Program
         {
             Console.WriteLine($"Connected to {connectionDescription}");
 
-            if (device is not DaqifiStreamingDevice streamingDevice)
-            {
-                Console.Error.WriteLine("Firmware update requires a streaming device connection.");
-                return 1;
-            }
-
             Console.WriteLine($"Starting PIC32 firmware update with HEX file: {firmwareHexPath}");
             await firmwareUpdateService.UpdateFirmwareAsync(
-                streamingDevice,
+                device,
                 firmwareHexPath,
-                progress);
+                progress: progress);
 
             Console.WriteLine("Firmware update completed successfully.");
             return 0;
@@ -628,14 +608,14 @@ internal class Program
 
     private static async Task DiscoverAsync(int timeoutSeconds)
     {
-        using var finder = new WiFiDeviceFinder();
+        using var finder = new WifiDeviceFinder();
         var timeout = TimeSpan.FromSeconds(timeoutSeconds <= 0 ? 5 : timeoutSeconds);
         var devices = await finder.DiscoverAsync(timeout);
 
         Console.WriteLine("Discovered WiFi devices:");
         foreach (var device in devices)
         {
-            Console.WriteLine($"  - {device.Name} ({device.IPAddress}:{device.Port}) SN:{device.SerialNumber}");
+            Console.WriteLine($"  - {device.Name} ({device.IpAddress}:{device.Port}) SN:{device.SerialNumber}");
         }
     }
 
@@ -738,7 +718,7 @@ internal class Program
         watcher.ScanError += (_, args) =>
         {
             hadError = true;
-            Console.Error.WriteLine($"Scan error: {args.Exception.Message}");
+            Console.Error.WriteLine($"Scan error: {args.Error.Message}");
         };
 
         using var stopCts = new CancellationTokenSource();
@@ -819,9 +799,9 @@ internal class Program
             return device.PortName!;
         }
 
-        if (device.IPAddress != null)
+        if (device.IpAddress != null)
         {
-            return $"{device.IPAddress}:{device.Port}";
+            return $"{device.IpAddress}:{device.Port}";
         }
 
         return device.ConnectionType.ToString();
@@ -862,18 +842,10 @@ internal class Program
         {
             Console.WriteLine($"Connected to {connectionDescription}");
 
-            if (device is not DaqifiStreamingDevice streamingDevice)
-            {
-                Console.Error.WriteLine("SD card operations require a streaming device.");
-                return 1;
-            }
-
-            await streamingDevice.InitializeAsync();
-
             if (options.SdStorage)
             {
                 Console.WriteLine("Querying SD card storage...");
-                var storage = await streamingDevice.GetSdCardStorageAsync();
+                var storage = await device.GetSdCardStorageAsync();
                 Console.WriteLine($"  Free:  {storage.FreeBytes,15:N0} bytes ({storage.FreeBytes / 1024.0 / 1024.0:F2} MiB)");
                 Console.WriteLine($"  Used:  {storage.UsedBytes,15:N0} bytes ({storage.UsedBytes / 1024.0 / 1024.0:F2} MiB)");
                 Console.WriteLine($"  Total: {storage.TotalBytes,15:N0} bytes ({storage.TotalBytes / 1024.0 / 1024.0:F2} MiB)");
@@ -885,7 +857,7 @@ internal class Program
             else if (options.SdList)
             {
                 Console.WriteLine("Listing SD card files...");
-                var files = await streamingDevice.GetSdCardFilesAsync();
+                var files = await device.GetSdCardFilesAsync();
 
                 if (files.Count == 0)
                 {
@@ -905,43 +877,16 @@ internal class Program
             }
             else if (options.SdLogStart)
             {
-                streamingDevice.StreamingFrequency = options.SampleRate;
+                // Without --channels every analog input goes into the log, and the digital lines always do.
+                var inputs = string.IsNullOrWhiteSpace(options.ChannelMask)
+                    ? device.GetChannelsSnapshot().Where(c => c.Type == ChannelType.Analog)
+                    : SelectChannels(device, options).Where(c => c.Type == ChannelType.Analog);
+                device.EnableChannels(inputs.Concat(
+                    device.GetChannelsSnapshot().Where(c => c.Type == ChannelType.Digital)));
+                device.SampleRateHz = options.SampleRate;
 
-                // Enable channels before starting SD card logging. Core's
-                // StartSdCardLoggingAsync only forwards the channel mask — it does
-                // not enable channels itself. Without an explicit mask we enable all
-                // ADC channels (the device reports AnalogInputChannels in its
-                // capabilities after InitializeAsync) and DIO ports so the log
-                // file is not empty.
-                var channelMask = options.ChannelMask;
-                if (!string.IsNullOrWhiteSpace(channelMask) && !IsValidChannelMask(channelMask))
-                {
-                    Console.Error.WriteLine($"Invalid channel mask: {channelMask}");
-                    return 1;
-                }
-
-                if (string.IsNullOrWhiteSpace(channelMask))
-                {
-                    var adcCount = streamingDevice.Metadata.Capabilities.AnalogInputChannels;
-                    if (adcCount > 0)
-                    {
-                        channelMask = ((1u << adcCount) - 1).ToString();
-                    }
-                }
-
-                if (!string.IsNullOrWhiteSpace(channelMask))
-                {
-                    streamingDevice.Send(ScpiMessageProducer.EnableAdcChannels(channelMask));
-                    await Task.Delay(100);
-                }
-
-                streamingDevice.Send(ScpiMessageProducer.EnableDioPorts());
-                await Task.Delay(100);
-
-                await streamingDevice.StartSdCardLoggingAsync(
-                    channelMask: channelMask,
-                    format: options.SdLogFormat);
-                Console.WriteLine("SD card logging started.");
+                var recording = await device.StartSdCardLoggingAsync(format: options.SdLogFormat);
+                Console.WriteLine($"SD card logging started: {recording.FileName}");
 
                 if (options.DurationSeconds > 0)
                 {
@@ -964,7 +909,7 @@ internal class Program
                         // Expected
                     }
 
-                    await streamingDevice.StopSdCardLoggingAsync();
+                    await device.StopSdCardLoggingAsync();
                     Console.WriteLine("SD card logging stopped.");
                 }
                 else
@@ -974,17 +919,17 @@ internal class Program
             }
             else if (options.SdLogStop)
             {
-                await streamingDevice.StopSdCardLoggingAsync();
+                await device.StopSdCardLoggingAsync();
                 Console.WriteLine("SD card logging stopped.");
             }
             else if (!string.IsNullOrWhiteSpace(options.SdDeleteFileName))
             {
                 Console.WriteLine($"Deleting SD card file: {options.SdDeleteFileName}");
-                await streamingDevice.DeleteSdCardFileAsync(options.SdDeleteFileName);
+                await device.DeleteSdCardFileAsync(options.SdDeleteFileName);
                 Console.WriteLine("Delete command sent.");
 
                 Console.WriteLine("Refreshing file list...");
-                var files = streamingDevice.SdCardFiles;
+                var files = device.SdCardFiles;
                 foreach (var file in files)
                 {
                     var dateStr = file.CreatedDate?.ToString("yyyy-MM-dd HH:mm:ss") ?? "unknown date";
@@ -1026,7 +971,7 @@ internal class Program
                         bufferSize: 65536,
                         useAsync: true))
                     {
-                        result = await streamingDevice.DownloadSdCardFileAsync(
+                        result = await device.DownloadSdCardFileAsync(
                             options.SdDownloadFileName, destinationStream, progress);
                     }
 
@@ -1052,14 +997,14 @@ internal class Program
                 }
 
                 Console.WriteLine();
-                Console.WriteLine($"Download complete: {result.FileSize:N0} bytes in {result.Duration.TotalSeconds:F1}s");
+                Console.WriteLine($"Download complete: {result.SizeInBytes:N0} bytes in {result.Duration.TotalSeconds:F1}s");
                 Console.WriteLine($"Saved to: {destinationPath}");
 
                 // Parse the downloaded file (any supported format). The format is a property of the
                 // file's name on the device, not of wherever the user chose to save it — otherwise
                 // a --sd-download-to path with no extension (or a different one) would silently
                 // skip the parse that --sd-download documents.
-                if (IsParseableLogFile(options.SdDownloadFileName))
+                if (SdCardLogFile.TryDetectFormat(options.SdDownloadFileName, out SdCardLogFormat _))
                 {
                     Console.WriteLine();
                     Console.WriteLine("--- Parsing downloaded file ---");
@@ -1067,7 +1012,7 @@ internal class Program
 
                     // Pass the connected device's config so the parser can
                     // scale raw ADC values using the device's calibration.
-                    var deviceConfig = SdCardDeviceConfiguration.FromDevice((DaqifiDevice)device);
+                    var deviceConfig = SdCardDeviceConfiguration.FromDevice(device);
                     return await RunSdCardParseAsync(options, deviceConfig, options.SdDownloadFileName);
                 }
             }
@@ -1077,7 +1022,7 @@ internal class Program
                 var confirm = Console.ReadLine()?.Trim().ToLowerInvariant();
                 if (confirm == "y")
                 {
-                    await streamingDevice.FormatSdCardAsync();
+                    await device.FormatSdCardAsync();
                     Console.WriteLine("Format command sent.");
                 }
                 else
@@ -1181,18 +1126,6 @@ internal class Program
         return destinationPath;
     }
 
-    /// <summary>
-    /// Whether <paramref name="fileName"/> names a log format the parser understands.
-    /// </summary>
-    /// <remarks>
-    /// The extensions are listed here rather than read from Core (<c>TryDetectFormat</c> /
-    /// <c>SupportedExtensions</c>) because this project also builds against the pinned
-    /// <c>Daqifi.Core</c> package release, which predates both — the same reason
-    /// <see cref="GetLogFormatLabel(string)"/> lists them too.
-    /// </remarks>
-    private static bool IsParseableLogFile(string fileName)
-        => Path.GetExtension(fileName).ToLowerInvariant() is ".bin" or ".csv" or ".json";
-
     private static bool EndsWithDirectorySeparator(string path)
     {
         return path.EndsWith(Path.DirectorySeparatorChar) || path.EndsWith(Path.AltDirectorySeparatorChar);
@@ -1217,13 +1150,18 @@ internal class Program
             return 1;
         }
 
+        if (WritesOverTheRecording(filePath, options))
+        {
+            return 1;
+        }
+
         // When the file was downloaded, its identity for parsing purposes is the device-side name.
         var formatSourceName = sourceFileName ?? filePath;
 
         SdCardLogFormat format;
         try
         {
-            format = SdCardFileParserFactory.DetectFormat(formatSourceName);
+            format = SdCardLogFile.DetectFormat(formatSourceName);
         }
         catch (ArgumentException ex)
         {
@@ -1233,6 +1171,13 @@ internal class Program
 
         var formatLabel = GetLogFormatLabel(format);
         Console.WriteLine($"Parsing {formatLabel} SD card log file: {filePath}");
+
+        // A .bin log doesn't say which inputs it holds. --channels does, and then the CSV has those columns only.
+        var inputs = ChannelNumbers(options.ChannelMask);
+        if (inputs is not null && deviceConfig is not null)
+        {
+            deviceConfig = deviceConfig with { AnalogPortCount = inputs.Count };
+        }
 
         var parseOptions = new SdCardParseOptions
         {
@@ -1244,7 +1189,8 @@ internal class Program
                 var unit = format == SdCardLogFormat.Protobuf ? "messages" : "lines";
                 Console.Write($"\r  {pct}% — {p.MessagesRead} {unit} read ({p.BytesRead} bytes)");
             }),
-            ConfigurationOverride = deviceConfig
+            ConfigurationOverride = deviceConfig,
+            AnalogChannelNumbers = inputs
         };
 
         try
@@ -1261,7 +1207,7 @@ internal class Program
                 bufferSize: parseOptions.BufferSize,
                 useAsync: true);
 
-            var session = await SdCardFileParserFactory.ParseWithFormatAsync(
+            var session = await SdCardLogFile.ParseWithFormatAsync(
                 parseStream,
                 Path.GetFileName(formatSourceName),
                 format,
@@ -1269,9 +1215,9 @@ internal class Program
             Console.WriteLine();
 
             Console.WriteLine($"File: {session.FileName}");
-            if (session.FileCreatedDate.HasValue)
+            if (session.CreatedDate.HasValue)
             {
-                Console.WriteLine($"Created: {session.FileCreatedDate.Value:yyyy-MM-dd HH:mm:ss}");
+                Console.WriteLine($"Created: {session.CreatedDate.Value:yyyy-MM-dd HH:mm:ss}");
             }
 
             if (session.DeviceConfig != null)
@@ -1280,10 +1226,22 @@ internal class Program
                 Console.WriteLine($"Device Config:");
                 Console.WriteLine($"  Analog ports:     {cfg.AnalogPortCount}");
                 Console.WriteLine($"  Digital ports:    {cfg.DigitalPortCount}");
-                Console.WriteLine($"  Timestamp freq:   {cfg.TimestampFrequency} Hz");
-                if (cfg.FirmwareRevision != null) Console.WriteLine($"  Firmware:         {cfg.FirmwareRevision}");
+                Console.WriteLine($"  Timestamp freq:   {cfg.TimestampFrequencyHz} Hz");
+                if (cfg.FirmwareVersion != null) Console.WriteLine($"  Firmware:         {cfg.FirmwareVersion}");
                 if (cfg.DevicePartNumber != null) Console.WriteLine($"  Part number:      {cfg.DevicePartNumber}");
                 if (cfg.DeviceSerialNumber != null) Console.WriteLine($"  Serial number:    {cfg.DeviceSerialNumber}");
+            }
+
+            if (session.AnalogChannelNumbers is null && session.ObservedAnalogValueCount > 0)
+            {
+                Console.WriteLine(
+                    "This log doesn't say which inputs it holds. They are counted from AI0. " +
+                    "To name them, give the --channels of the recording.");
+            }
+
+            if (session.AsSampleSource().ValueUnit == SampleValueUnits.Unscaled)
+            {
+                Console.WriteLine("This log doesn't say how to convert its values to volts. They can be raw ADC counts.");
             }
 
             if (!string.IsNullOrWhiteSpace(options.SdExportCsvPath))
@@ -1291,23 +1249,10 @@ internal class Program
                 return await ExportSdSessionToCsvAsync(session, options.SdExportCsvPath!);
             }
 
-            var sampleCount = 0;
-            using var outputWriter = CreateOutputWriter(options);
-
-            await foreach (var sample in session.Samples)
-            {
-                sampleCount++;
-
-                if (options.MessageLimit > 0 && sampleCount > options.MessageLimit)
-                {
-                    break;
-                }
-
-                var analogStr = string.Join(", ",
-                    sample.AnalogValues.Select(v => v.ToString("F3", CultureInfo.InvariantCulture)));
-                outputWriter.WriteLine(
-                    $"[{sample.Timestamp:HH:mm:ss.fff}] analog=[{analogStr}] digital=0x{sample.DigitalData:X}");
-            }
+            var sampleCount = string.IsNullOrWhiteSpace(options.OutputPath)
+                ? await WriteSdSamplesAsync(session, CreateOutputWriter(options), options.MessageLimit)
+                : await ReplaceWhenCompleteAsync(
+                    options.OutputPath, writer => WriteSdSamplesAsync(session, writer, options.MessageLimit), _ => true);
 
             Console.WriteLine($"Total samples: {sampleCount}");
             return 0;
@@ -1319,89 +1264,116 @@ internal class Program
         }
     }
 
-    private static async Task<int> ExportSdSessionToCsvAsync(SdCardLogSession session, string outputPath)
+    /// <summary>Writes one line per sample and returns how many there were. A limit of 0 means all of them.</summary>
+    private static async Task<int> WriteSdSamplesAsync(SdCardLogSession session, TextWriter writer, int limit)
     {
-        // Determine analog port count: prefer the file's status message; fall back to peeking
-        // the first sample (which carries the actual emitted analog values).
-        IAsyncEnumerable<SdCardLogEntry> samplesForExport;
-        int analogCount;
+        var count = 0;
+        await foreach (var sample in session.Samples)
+        {
+            var analogStr = string.Join(", ",
+                sample.AnalogValues.Select(v => v.ToString("F3", CultureInfo.InvariantCulture)));
+            await writer.WriteLineAsync(
+                $"[{sample.Timestamp:HH:mm:ss.fff}] analog=[{analogStr}] digital=0x{sample.DigitalData:X}");
 
-        if (session.DeviceConfig is not null)
-        {
-            analogCount = session.DeviceConfig.AnalogPortCount;
-            samplesForExport = session.Samples;
-        }
-        else
-        {
-            var enumerator = session.Samples.GetAsyncEnumerator();
-            if (!await enumerator.MoveNextAsync())
+            count++;
+            if (limit > 0 && count >= limit)
             {
-                Console.Error.WriteLine("Cannot export to CSV: file is empty.");
-                await enumerator.DisposeAsync();
-                return 1;
+                break;
             }
-
-            var first = enumerator.Current;
-            analogCount = first.AnalogValues.Count;
-            samplesForExport = PrependAndStreamAsync(first, enumerator);
         }
 
-        var sampleSource = new SdCardSampleSource(
-            new SdCardLogSession(session.FileName, session.FileCreatedDate, session.DeviceConfig, samplesForExport),
-            analogCount);
-        var exporter = new CsvExporter();
-        var exportOptions = new CsvExportOptions { UseRelativeTime = false };
-
-        Console.WriteLine($"Exporting CSV to: {outputPath}");
-        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
-        long rowsWritten = 0;
-        var lastReport = stopwatch.Elapsed;
-
-        await using (var fileStream = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.Read))
-        await using (var writer = new StreamWriter(fileStream))
-        {
-            var countingSource = new RowCountingSampleSource(sampleSource, rows =>
-            {
-                rowsWritten = rows;
-                if (stopwatch.Elapsed - lastReport > TimeSpan.FromMilliseconds(250))
-                {
-                    Console.Write($"\r  {rows} rows written ({rows / Math.Max(1, stopwatch.Elapsed.TotalSeconds):N0} rows/s)");
-                    lastReport = stopwatch.Elapsed;
-                }
-            });
-
-            await exporter.ExportAsync(countingSource, writer, exportOptions);
-        }
-
-        stopwatch.Stop();
-        Console.WriteLine();
-
-        var fileInfo = new FileInfo(outputPath);
-        var seconds = stopwatch.Elapsed.TotalSeconds;
-        var rowsPerSec = seconds > 0 ? rowsWritten / seconds : 0;
-        var mbPerSec = seconds > 0 ? fileInfo.Length / seconds / (1024.0 * 1024.0) : 0;
-
-        Console.WriteLine($"Wrote {rowsWritten:N0} rows ({fileInfo.Length:N0} bytes) in {seconds:F2}s");
-        Console.WriteLine($"  Throughput: {rowsPerSec:N0} rows/s, {mbPerSec:F2} MB/s");
-        return 0;
+        await writer.FlushAsync();
+        return count;
     }
 
-    private static async IAsyncEnumerable<SdCardLogEntry> PrependAndStreamAsync(
-        SdCardLogEntry first,
-        IAsyncEnumerator<SdCardLogEntry> rest)
+    /// <summary>
+    /// Writes a file beside <paramref name="path"/> and renames it at the end, if <paramref name="keep"/> says so.
+    /// A failure leaves an older file as it was. The recording survives too when the path is a hard link to it.
+    /// </summary>
+    private static async Task<T> ReplaceWhenCompleteAsync<T>(string path, Func<TextWriter, Task<T>> write, Func<T, bool> keep)
     {
+        var target = RealPath(path);
+        var partial = $"{target}.{Guid.NewGuid():N}.partial";
         try
         {
-            yield return first;
-            while (await rest.MoveNextAsync())
+            T result;
+            await using (var writer = new StreamWriter(partial))
             {
-                yield return rest.Current;
+                result = await write(writer);
             }
+
+            if (keep(result))
+            {
+                File.Move(partial, target, overwrite: true);
+            }
+
+            return result;
         }
         finally
         {
-            await rest.DisposeAsync();
+            File.Delete(partial);
         }
+    }
+
+    private static async Task<int> ExportSdSessionToCsvAsync(SdCardLogSession session, string outputPath)
+    {
+        Console.WriteLine($"Exporting CSV to: {outputPath}");
+        var stopwatch = Stopwatch.StartNew();
+
+        var source = session.AsSampleSource();
+        var rows = await ReplaceWhenCompleteAsync(outputPath, async writer =>
+        {
+            await new CsvExporter().ExportAsync(source, writer, ReadableCsv);
+            return source.RowCount;
+        }, count => count > 0);
+        if (rows == 0)
+        {
+            Console.Error.WriteLine("The log has no samples, so no CSV was written.");
+            return 1;
+        }
+
+        Console.WriteLine($"Wrote {source.RowCount:N0} rows in {stopwatch.Elapsed.TotalSeconds:F2}s");
+
+        var lost = source.DroppedAnalogColumns + source.UnmappedAnalogValueCount;
+        if (lost > 0)
+        {
+            Console.Error.WriteLine(
+                "Warning: some samples have more analog values than the log names inputs. Those values are not in the CSV.");
+        }
+
+        return 0;
+    }
+
+    /// <summary>
+    /// Whether <c>--sd-export-csv</c> or <c>--output</c> names the recording itself. Writing there would empty
+    /// it before it is read. Prints the error.
+    /// </summary>
+    private static bool WritesOverTheRecording(string recordingPath, CliOptions options)
+    {
+        var ignoreCase = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        foreach (var (name, path) in new[] { ("--sd-export-csv", options.SdExportCsvPath), ("--output", options.OutputPath) })
+        {
+            if (!string.IsNullOrWhiteSpace(path) && string.Equals(RealPath(path), RealPath(recordingPath), ignoreCase))
+            {
+                Console.Error.WriteLine($"{name} names the recording itself: {path}. Choose another file.");
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>The full path with every symbolic link followed, also when the file doesn't exist yet.</summary>
+    private static string RealPath(string path)
+    {
+        var full = Path.GetFullPath(path);
+        if (Path.GetDirectoryName(full) is not { } directory)
+        {
+            return full;
+        }
+
+        var file = new FileInfo(Path.Combine(RealPath(directory), Path.GetFileName(full)));
+        return file.LinkTarget is null ? file.FullName : RealPath(file.ResolveLinkTarget(returnFinalTarget: true)!.FullName);
     }
 
     /// <summary>
@@ -1410,6 +1382,11 @@ internal class Program
     /// </summary>
     private static async Task<int> RunCaptureAndParseAsync(CliOptions options)
     {
+        if (WritesOverTheRecording(options.CaptureAndParsePath!, options))
+        {
+            return 1;
+        }
+
         var connection = await ConnectAsync(options);
         if (connection is null)
         {
@@ -1427,65 +1404,53 @@ internal class Program
             Console.WriteLine($"Connected to {connectionDescription}");
             Console.WriteLine($"Capturing raw stream to: {capturePath}");
 
-            await using var captureStream = new FileStream(capturePath, FileMode.Create, FileAccess.Write, FileShare.Read);
-            var messageCount = 0;
-            var statusCaptured = false;
-
             using var stopCts = new CancellationTokenSource();
-            if (options.DurationSeconds > 0)
-            {
-                stopCts.CancelAfter(TimeSpan.FromSeconds(options.DurationSeconds));
-            }
-
-            var captureLock = new object();
-            device.MessageReceived += (_, eventArgs) =>
-            {
-                if (stopCts.IsCancellationRequested) return;
-                if (eventArgs.Message.Data is not DaqifiOutMessage message) return;
-
-                lock (captureLock)
-                {
-                    // Write varint-prefixed protobuf to file
-                    var payload = message.ToByteArray();
-                    var coded = new Google.Protobuf.CodedOutputStream(captureStream, leaveOpen: true);
-                    coded.WriteLength(payload.Length);
-                    coded.Flush();
-                    captureStream.Write(payload, 0, payload.Length);
-                    captureStream.Flush();
-
-                    var msgType = ProtobufProtocolHandler.DetectMessageType(message);
-                    if (msgType == ProtobufMessageType.Status) statusCaptured = true;
-                }
-
-                Interlocked.Increment(ref messageCount);
-                Console.Write($"\r  Captured {messageCount} messages (status: {(statusCaptured ? "yes" : "no")})");
-            };
-
             Console.CancelKeyPress += (_, eventArgs) =>
             {
                 eventArgs.Cancel = true;
                 stopCts.Cancel();
             };
 
-            device.Send(ScpiMessageProducer.StartStreaming(options.SampleRate));
-            Console.WriteLine($"Streaming at {options.SampleRate} Hz for {options.DurationSeconds}s...");
-
-            try
+            var messageCount = 0;
+            await using (var captureStream = new FileStream(capturePath, FileMode.Create, FileAccess.Write, FileShare.Read))
             {
-                await Task.Delay(Timeout.InfiniteTimeSpan, stopCts.Token);
-            }
-            catch (OperationCanceledException) { }
+                // A recording on the card has the same form: each message with its length in front.
+                void Capture(object? sender, MessageReceivedEventArgs eventArgs)
+                {
+                    eventArgs.Message.WriteDelimitedTo(captureStream);
+                    messageCount++;
+                }
 
-            device.Send(ScpiMessageProducer.StopStreaming);
-            await Task.Delay(500); // Let final messages arrive
-            Console.WriteLine();
+                device.EnableChannels(SelectChannels(device, options));
+                device.SampleRateHz = options.SampleRate;
+                device.StreamMessageReceived += Capture;
+                await device.StartStreamingAsync(stopCts.Token);
+                Console.WriteLine($"Streaming at {options.SampleRate} Hz...");
+                if (options.DurationSeconds > 0)
+                {
+                    stopCts.CancelAfter(TimeSpan.FromSeconds(options.DurationSeconds));
+                }
+
+                try
+                {
+                    await Task.Delay(Timeout.InfiniteTimeSpan, stopCts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    // Expected: the duration is over, or Ctrl+C.
+                }
+
+                await device.StopStreamingAsync();
+                device.StreamMessageReceived -= Capture;
+            }
+
             Console.WriteLine($"Capture complete: {messageCount} messages written to {capturePath}");
 
             // Now parse the captured file
             Console.WriteLine();
             Console.WriteLine("--- Parsing captured file ---");
             options.SdParsePath = capturePath;
-            return await RunSdCardParseAsync(options);
+            return await RunSdCardParseAsync(options, SdCardDeviceConfiguration.FromDevice(device));
         }
         catch (Exception ex)
         {
@@ -1516,16 +1481,8 @@ internal class Program
         {
             Console.WriteLine($"Connected to {connectionDescription}");
 
-            if (device is not DaqifiStreamingDevice streamingDevice)
-            {
-                Console.Error.WriteLine("LAN chip info query requires a streaming device.");
-                return 1;
-            }
-
-            await streamingDevice.InitializeAsync();
-
             Console.WriteLine("Querying LAN chip info...");
-            var info = await streamingDevice.GetLanChipInfoAsync();
+            var info = await device.GetWifiChipInfoAsync();
 
             if (info == null)
             {
@@ -1534,7 +1491,7 @@ internal class Program
             }
 
             Console.WriteLine($"ChipId:    {info.ChipId}");
-            Console.WriteLine($"FwVersion: {info.FwVersion}");
+            Console.WriteLine($"FwVersion: {info.FirmwareVersion}");
             Console.WriteLine($"BuildDate: {info.BuildDate}");
             return 0;
         }
@@ -1550,181 +1507,80 @@ internal class Program
         }
     }
 
-    private static bool IsStreamLikeMessage(DaqifiOutMessage message)
-    {
-        return message.AnalogInData.Count > 0 ||
-               message.AnalogInDataFloat.Count > 0 ||
-               message.DigitalData.Length > 0;
-    }
-
-    private static void WriteMergedSample(
-        TextWriter writer,
-        DaqifiOutMessage analogMessage,
-        DaqifiOutMessage? digitalMessage,
-        OutputFormat format,
-        ref int messageCount,
-        int messageLimit,
-        CancellationTokenSource stopCts)
-    {
-        var currentCount = Interlocked.Increment(ref messageCount);
-        if (messageLimit > 0 && currentCount > messageLimit)
-        {
-            return;
-        }
-
-        switch (format)
-        {
-            case OutputFormat.Jsonl:
-                writer.WriteLine(ToJsonLine(analogMessage, digitalMessage));
-                break;
-            case OutputFormat.Csv:
-                writer.WriteLine(ToCsvLine(analogMessage, digitalMessage));
-                break;
-            default:
-                writer.WriteLine(ToTextLine(analogMessage, digitalMessage));
-                break;
-        }
-
-        if (messageLimit > 0 && currentCount >= messageLimit)
-        {
-            stopCts.Cancel();
-        }
-    }
-
     /// <summary>
-    /// Prints the device's reported channel counts, firmware revision and serial number from the
-    /// metadata that connect/initialization already parsed.
+    /// Prints what the device said about itself while connecting.
     /// </summary>
     private static void WriteStatusSummary(DeviceMetadata metadata)
     {
-        WriteStatusSummary(
-            metadata.Capabilities.AnalogInputChannels,
-            metadata.Capabilities.DigitalChannels,
-            metadata.FirmwareVersion,
-            metadata.SerialNumber);
-    }
+        static string Known(string? text) => string.IsNullOrWhiteSpace(text) ? "unknown" : text;
 
-    /// <summary>
-    /// Prints the same summary for a status message that arrives while a handler is subscribed.
-    /// </summary>
-    private static void WriteStatusSummary(DaqifiOutMessage message)
-    {
-        WriteStatusSummary(
-            (int)message.AnalogInPortNum,
-            (int)message.DigitalPortNum,
-            message.DeviceFwRev,
-            message.DeviceSn == 0 ? null : message.DeviceSn.ToString(CultureInfo.InvariantCulture));
-    }
-
-    private static void WriteStatusSummary(int analogInPorts, int digitalPorts, string? firmware, string? serialNumber)
-    {
-        // Written to the console rather than the sample output writer: this is diagnostic output,
-        // and mixing it into a --output CSV/JSONL file would corrupt the data.
+        // Written to the console rather than the sample output: in a --output file it would corrupt the data.
+        var health = metadata.Health;
+        var battery = health.BatteryPercent is { } percent ? $" battery={percent}%" : string.Empty;
+        var temperature = health.BoardTemperatureCelsius is { } celsius ? $" temperature={celsius}C" : string.Empty;
         Console.WriteLine(
-            $"Status: analogIn={analogInPorts} digital={digitalPorts} " +
-            $"fw={(string.IsNullOrWhiteSpace(firmware) ? "unknown" : firmware)} " +
-            $"sn={(string.IsNullOrWhiteSpace(serialNumber) ? "unknown" : serialNumber)}");
+            $"Status: analogIn={metadata.Capabilities.AnalogInputChannelCount} " +
+            $"digital={metadata.Capabilities.DigitalChannelCount} " +
+            $"fw={Known(metadata.FirmwareVersion)} sn={Known(metadata.SerialNumber)}{battery}{temperature}");
     }
 
-    private static string ToTextLine(DaqifiOutMessage analogMsg, DaqifiOutMessage? digitalMsg)
+    private static string ToTextLine(IReadOnlyList<LiveSample> row, IReadOnlyList<IChannel> channels)
     {
         var builder = new StringBuilder();
-        if (analogMsg.MsgTimeStamp != 0)
+        builder.Append(CultureInfo.InvariantCulture, $"{row[0].Sample.Timestamp.ToLocalTime():HH:mm:ss.fff}");
+
+        foreach (var (channel, sample) in row.Where(s => s.Channel.Type == ChannelType.Analog))
         {
-            builder.Append("ts=");
-            builder.Append(analogMsg.MsgTimeStamp.ToString(CultureInfo.InvariantCulture));
-            builder.Append(' ');
+            builder.Append(CultureInfo.InvariantCulture, $"  {channel.Name}={sample.Value:F4} {sample.Unit ?? "V"}");
         }
 
-        var analogValues = analogMsg.AnalogInDataFloat.Count > 0
-            ? analogMsg.AnalogInDataFloat.Select(value => value.ToString("F3", CultureInfo.InvariantCulture)).ToList()
-            : analogMsg.AnalogInData.Select(value => value.ToString(CultureInfo.InvariantCulture)).ToList();
-
-        if (analogValues.Count > 0)
+        if (DigitalLines(row, channels) is { } lines)
         {
-            builder.Append("analog=[");
-            builder.Append(string.Join(", ", analogValues.Take(8)));
-            if (analogValues.Count > 8)
-            {
-                builder.Append(", ...");
-            }
-            builder.Append(']');
-        }
-
-        // Prefer the paired digital message; fall back to analog message's own digital data
-        var digitalSource = digitalMsg ?? analogMsg;
-        if (digitalSource.DigitalData.Length > 0)
-        {
-            var digital = BitConverter.ToString(digitalSource.DigitalData.ToByteArray());
-            builder.Append(" digital=");
-            builder.Append(digital);
+            builder.Append(CultureInfo.InvariantCulture, $"  digital=0x{lines:X4}");
         }
 
         return builder.ToString();
     }
 
-    private static string ToCsvLine(DaqifiOutMessage analogMsg, DaqifiOutMessage? digitalMsg)
+    /// <summary>The digital lines of a row as one number, line 0 in the lowest bit. Null without any.</summary>
+    private static uint? DigitalLines(IReadOnlyList<LiveSample> row, IReadOnlyList<IChannel> channels)
     {
-        var analogValues = analogMsg.AnalogInDataFloat.Count > 0
-            ? analogMsg.AnalogInDataFloat.Select(value => value.ToString("F6", CultureInfo.InvariantCulture)).ToList()
-            : analogMsg.AnalogInData.Select(value => value.ToString(CultureInfo.InvariantCulture)).ToList();
-
-        var timestamp = analogMsg.MsgTimeStamp.ToString(CultureInfo.InvariantCulture);
-        var analog = string.Join(",", analogValues);
-
-        var digitalSource = digitalMsg ?? analogMsg;
-        var digital = digitalSource.DigitalData.Length > 0
-            ? BitConverter.ToString(digitalSource.DigitalData.ToByteArray())
-            : string.Empty;
-
-        return $"{timestamp},{analog},{digital}";
+        var digital = row.Where(s => s.Channel.Type == ChannelType.Digital).ToList();
+        return digital.Count == 0
+            ? null
+            : digital.Aggregate(0u, (lines, s) => s.Sample.Value != 0 ? lines | (1u << s.Channel.ChannelNumber) : lines);
     }
 
-    private static string ToJsonLine(DaqifiOutMessage analogMsg, DaqifiOutMessage? digitalMsg)
+    /// <summary>
+    /// One JSON object. <c>analog</c> has one value for each analog input, in the order of the inputs, and
+    /// <c>null</c> where the device sent none.
+    /// </summary>
+    private static string ToJsonLine(IReadOnlyList<LiveSample> row, IReadOnlyList<IChannel> channels)
     {
-        var analogValues = analogMsg.AnalogInDataFloat.Count > 0
-            ? analogMsg.AnalogInDataFloat.Select(value => value.ToString("F6", CultureInfo.InvariantCulture)).ToList()
-            : analogMsg.AnalogInData.Select(value => value.ToString(CultureInfo.InvariantCulture)).ToList();
+        var analog = channels
+            .Where(channel => channel.Type == ChannelType.Analog)
+            .Select(channel => row.FirstOrDefault(s => s.Channel == channel)?.Sample.Value);
 
-        var digitalSource = digitalMsg ?? analogMsg;
-        var digitalBytes = digitalSource.DigitalData.Length > 0
-            ? BitConverter.ToString(digitalSource.DigitalData.ToByteArray())
-            : string.Empty;
-
-        return "{" +
-               $"\"ts\":{analogMsg.MsgTimeStamp.ToString(CultureInfo.InvariantCulture)}," +
-               $"\"analog\":[{string.Join(",", analogValues)}]," +
-               $"\"digital\":\"{digitalBytes}\"" +
-               "}";
+        return JsonSerializer.Serialize(new
+        {
+            time = row[0].Sample.Timestamp,
+            ts = row[0].Sample.DeviceTimestamp,
+            analog,
+            digital = DigitalLines(row, channels)
+        });
     }
 
     private static TextWriter CreateOutputWriter(CliOptions options)
     {
-        if (options.OutputFormat == OutputFormat.Csv)
-        {
-            options.EmitCsvHeader = true;
-        }
-
-        if (string.IsNullOrWhiteSpace(options.OutputPath))
-        {
-            return new PrefixedWriter(Console.Out, options);
-        }
-
-        var stream = new FileStream(options.OutputPath, FileMode.Create, FileAccess.Write, FileShare.Read);
-        var writer = new StreamWriter(stream, new UTF8Encoding(false));
-        return new PrefixedWriter(writer, options);
+        // Flushed after each line, so that another program can follow the file.
+        var stream = string.IsNullOrWhiteSpace(options.OutputPath)
+            ? Console.OpenStandardOutput()
+            : new FileStream(options.OutputPath, FileMode.Create, FileAccess.Write, FileShare.Read);
+        return new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
     }
 
     private static string GetLogFormatLabel(string fileName)
-    {
-        return Path.GetExtension(fileName).ToLowerInvariant() switch
-        {
-            ".bin" => "Protobuf",
-            ".json" => "JSON",
-            ".csv" => "CSV",
-            _ => "Unknown"
-        };
-    }
+        => SdCardLogFile.TryDetectFormat(fileName, out var format) ? GetLogFormatLabel(format) : "Unknown";
 
     private static string GetLogFormatLabel(SdCardLogFormat format)
     {
@@ -1735,11 +1591,6 @@ internal class Program
             SdCardLogFormat.Csv => "CSV",
             _ => "Unknown"
         };
-    }
-
-    private static bool IsValidChannelMask(string channelMask)
-    {
-        return uint.TryParse(channelMask, out _);
     }
 
     private static void PrintHelp()
@@ -1766,19 +1617,21 @@ internal class Program
         Console.WriteLine("Streaming Options:");
         Console.WriteLine($"  --rate <hz>              Streaming rate in Hz (default: {DefaultRate}).");
         Console.WriteLine($"  --duration <seconds>     Duration to stream (default: {DefaultDurationSeconds}).");
-        Console.WriteLine("  --channels <mask>        Enable ADC channels with a decimal bitmask (e.g. 7 = ch 0,1,2).");
-        Console.WriteLine("  --limit <count>          Stop after N stream messages.");
-        Console.WriteLine("  --min-samples <count>    Require at least N stream messages (exit code 2 on failure).");
+        Console.WriteLine("  --channels <mask>        Analog inputs as a decimal bitmask (default 1 = input 0; 7 = inputs 0, 1, 2).");
+        Console.WriteLine("  --digital                Stream the digital lines too.");
+        Console.WriteLine("  --limit <count>          Stop after N samples.");
+        Console.WriteLine("  --min-samples <count>    Require at least N samples (exit code 2 on failure).");
         Console.WriteLine();
         Console.WriteLine("Output Options:");
         Console.WriteLine("  --format <text|csv|jsonl> Output format for stream samples (default: text).");
         Console.WriteLine("  --output <path>          Write samples to file instead of stdout.");
+        Console.WriteLine("                           Without it, csv and jsonl send all messages to stderr.");
         Console.WriteLine("  --show-status            Print the device status summary after connecting.");
         Console.WriteLine();
         Console.WriteLine("SD Card Options:");
-        Console.WriteLine("  --sd-list                List files on the SD card (USB/serial only).");
-        Console.WriteLine("  --sd-storage             Show SD card free/used/total space (USB/serial only).");
-        Console.WriteLine("  --sd-log-start           Start SD card logging (use --duration to auto-stop).");
+        Console.WriteLine("  --sd-list                List files on the SD card.");
+        Console.WriteLine("  --sd-storage             Show SD card free/used/total space.");
+        Console.WriteLine("  --sd-log-start           Start SD card logging over USB (--duration ends it).");
         Console.WriteLine("  --sd-log-format <fmt>    Log format: protobuf (default), json, csv.");
         Console.WriteLine("  --sd-log-stop            Stop SD card logging.");
         Console.WriteLine("  --sd-delete <filename>   Delete a file from the SD card.");
@@ -1787,8 +1640,8 @@ internal class Program
         Console.WriteLine("                           save under the source file name.");
         Console.WriteLine("  --overwrite              Allow --sd-download to replace an existing destination file.");
         Console.WriteLine("  --sd-format              Format the SD card (erases all data).");
-        Console.WriteLine("  --sd-parse <path>        Parse a .bin log file from the SD card.");
-        Console.WriteLine("  --sd-export-csv <path>   With --sd-parse, write samples as CSV to <path> using Daqifi.Core's CsvExporter.");
+        Console.WriteLine("  --sd-parse <path>        Parse a .bin, .json or .csv log from the SD card.");
+        Console.WriteLine("  --sd-export-csv <path>   With --sd-parse or --sd-capture-parse, write the samples as CSV.");
         Console.WriteLine("  --sd-capture-parse <p>   Capture live stream to file, then parse it.");
         Console.WriteLine();
         Console.WriteLine("Firmware Download Options:");
@@ -1805,7 +1658,6 @@ internal class Program
         Console.WriteLine("Advanced Options:");
         Console.WriteLine($"  --connect-timeout <s>    Connect timeout in seconds (default: {DefaultConnectTimeoutSeconds}).");
         Console.WriteLine("  --connect-attempts <n>   Total connect attempts (default: 1).");
-        Console.WriteLine("  --keep-connected         Keep connection open after streaming stops.");
         Console.WriteLine("  -h, --help               Show this help.");
     }
 
@@ -1842,17 +1694,16 @@ internal class Program
         public int SampleRate { get; private set; } = DefaultRate;
         public int DurationSeconds { get; private set; } = DefaultDurationSeconds;
         public string? ChannelMask { get; private set; }
+        public bool Digital { get; private set; }
         public int MessageLimit { get; private set; }
         public int MinSamples { get; private set; }
         public OutputFormat OutputFormat { get; private set; } = OutputFormat.Text;
         public string? OutputPath { get; private set; }
         public int ConnectTimeoutSeconds { get; private set; } = DefaultConnectTimeoutSeconds;
         public int ConnectAttempts { get; private set; } = 1;
-        public bool KeepConnected { get; private set; }
         public bool ShowStatusMessages { get; private set; }
         public bool ShowHelp { get; private set; }
         public int DiscoveryTimeoutSeconds { get; private set; } = 5;
-        public bool EmitCsvHeader { get; set; }
         public bool SdList { get; private set; }
         public bool SdLogStart { get; private set; }
         public bool SdLogStop { get; private set; }
@@ -1917,6 +1768,9 @@ internal class Program
                     case "--channels":
                         options.ChannelMask = GetValue(args, ref i, arg, options.Errors);
                         break;
+                    case "--digital":
+                        options.Digital = true;
+                        break;
                     case "--limit":
                         options.MessageLimit = GetIntValue(args, ref i, arg, options.Errors, 0);
                         break;
@@ -1934,9 +1788,6 @@ internal class Program
                         break;
                     case "--connect-attempts":
                         options.ConnectAttempts = GetIntValue(args, ref i, arg, options.Errors, 1);
-                        break;
-                    case "--keep-connected":
-                        options.KeepConnected = true;
                         break;
                     case "--discover-timeout":
                         options.DiscoveryTimeoutSeconds = GetIntValue(args, ref i, arg, options.Errors, 5);
@@ -2092,9 +1943,10 @@ internal class Program
             }
 
             if (!string.IsNullOrWhiteSpace(options.SdExportCsvPath) &&
-                string.IsNullOrWhiteSpace(options.SdParsePath))
+                string.IsNullOrWhiteSpace(options.SdParsePath) &&
+                string.IsNullOrWhiteSpace(options.CaptureAndParsePath))
             {
-                options.Errors.Add("--sd-export-csv requires --sd-parse <path>.");
+                options.Errors.Add("--sd-export-csv requires --sd-parse <path> or --sd-capture-parse <path>.");
             }
 
             if (!string.IsNullOrWhiteSpace(options.SdDownloadDestination) &&
@@ -2190,31 +2042,5 @@ internal class Program
         Text,
         Csv,
         Jsonl
-    }
-
-    private sealed class PrefixedWriter : TextWriter
-    {
-        private readonly TextWriter _inner;
-        private readonly CliOptions _options;
-
-        public PrefixedWriter(TextWriter inner, CliOptions options)
-        {
-            _inner = inner;
-            _options = options;
-        }
-
-        public override Encoding Encoding => _inner.Encoding;
-
-        public override void WriteLine(string? value)
-        {
-            if (_options.EmitCsvHeader && _options.OutputFormat == OutputFormat.Csv)
-            {
-                _inner.WriteLine("timestamp,analog_values,digital_hex");
-                _options.EmitCsvHeader = false;
-            }
-
-            _inner.WriteLine(value);
-            _inner.Flush();
-        }
     }
 }
